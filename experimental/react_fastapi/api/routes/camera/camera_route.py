@@ -1,8 +1,16 @@
 import logging
 
 import cv2
-from fastapi import APIRouter
+from pathlib import Path
+
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
+
+from freemocap.system.paths_and_filenames.path_getters import get_freemocap_data_folder_path
+from freemocap.system.paths_and_filenames.file_and_folder_names import (
+    RECORDING_SESSIONS_FOLDER_NAME,
+    SYNCHRONIZED_VIDEOS_FOLDER_NAME,
+)
 from src.api.services.user_config import UserConfigService, WebcamConfigModel
 from src.cameras.detection.cam_singleton import get_or_create_cams
 from src.cameras.multicam_manager.cv_camera_manager import OpenCVCameraManager
@@ -14,6 +22,69 @@ logger = logging.getLogger(__name__)
 
 class CameraPreviewModel(BaseModel):
     session_id: str = None
+
+
+def _collision_safe_path(target_path: Path) -> Path:
+    if not target_path.exists():
+        return target_path
+
+    stem = target_path.stem
+    suffix = target_path.suffix
+    parent = target_path.parent
+
+    i = 1
+    while True:
+        candidate = parent / f"{stem}_{i}{suffix}"
+        if not candidate.exists():
+            return candidate
+        i += 1
+
+
+@camera_router.post("/camera/upload")
+async def upload_camera_clip(
+    session_id: str = Form(...),
+    file: UploadFile = File(...),
+):
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="No filename provided")
+
+    if Path(file.filename).suffix.lower() != ".mp4":
+        raise HTTPException(status_code=400, detail="Only .mp4 files are allowed")
+
+    session_path = (
+        Path(get_freemocap_data_folder_path())
+        / RECORDING_SESSIONS_FOLDER_NAME
+        / session_id
+    )
+    if not session_path.exists():
+        raise HTTPException(status_code=404, detail=f"session_id not found: {session_id}")
+
+    synchronized_videos_path = session_path / SYNCHRONIZED_VIDEOS_FOLDER_NAME
+    synchronized_videos_path.mkdir(parents=True, exist_ok=True)
+
+    dest_path = _collision_safe_path(synchronized_videos_path / Path(file.filename).name)
+
+    try:
+        with dest_path.open("wb") as f:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+    except Exception as e:
+        logger.exception("Failed to save uploaded mp4")
+        raise HTTPException(status_code=500, detail=f"Failed to save file: {e}") from e
+    finally:
+        try:
+            await file.close()
+        except Exception:
+            pass
+
+    return {
+        "session_id": session_id,
+        "saved_video_path": str(dest_path),
+        "status": "uploaded",
+    }
 
 
 @camera_router.post("/camera/config/{session_id}")
